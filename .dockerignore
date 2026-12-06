@@ -5,3 +5,6 @@ work/
 .idea/
 .vscode/
 *.log
+frontend/node_modules/
+frontend/.next/
+frontend/out/

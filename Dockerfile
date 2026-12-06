@@ -1,3 +1,10 @@
+FROM node:24-bookworm-slim AS frontend
+WORKDIR /frontend
+COPY frontend/package*.json ./
+RUN npm ci
+COPY frontend/ ./
+RUN npm run build
+
 FROM maven:3.9.9-eclipse-temurin-17 AS build
 WORKDIR /workspace
 COPY pom.xml mvnw mvnw.cmd ./
@@ -5,6 +12,7 @@ COPY .mvn .mvn
 RUN chmod +x mvnw
 RUN ./mvnw -B -DskipTests dependency:go-offline
 COPY src src
+COPY --from=frontend /frontend/out/ frontend/out/
 RUN ./mvnw -B -DskipTests package
 
 FROM eclipse-temurin:17-jre
