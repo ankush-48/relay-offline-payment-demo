@@ -91,7 +91,7 @@ flowchart LR
 | Layer | Tools |
 | --- | --- |
 | Backend | Java 17, Spring Boot, Spring Data JPA |
-| Frontend | React, Next.js, Tailwind CSS, IndexedDB, plus the classic Thymeleaf dashboard |
+| Frontend | Thymeleaf, JavaScript, HTML, CSS |
 | Persistence | H2, Flyway migrations |
 | Browser storage | IndexedDB, local-storage fallback |
 | Cryptography | AES-GCM, RSA-OAEP, SHA-256 packet hashing |
@@ -100,16 +100,13 @@ flowchart LR
 
 ## Run locally
 
-**Requirements:** Java 17 or newer and Node.js 24, or Docker. The Docker build packages the React frontend and Spring Boot API into one service.
+**Requirements:** Java 17 or newer. Docker is optional.
 
 ### Windows PowerShell
 
 ```powershell
 git clone https://github.com/ankush-48/relay-offline-payment-demo.git
 cd relay-offline-payment-demo
-npm ci --prefix frontend
-npm run build --prefix frontend
-$env:RELAY_DEMO_PUBLIC = "true"
 .\mvnw.cmd spring-boot:run
 ```
 
@@ -118,14 +115,10 @@ $env:RELAY_DEMO_PUBLIC = "true"
 ```bash
 git clone https://github.com/ankush-48/relay-offline-payment-demo.git
 cd relay-offline-payment-demo
-npm ci --prefix frontend
-npm run build --prefix frontend
-RELAY_DEMO_PUBLIC=true ./mvnw spring-boot:run
+./mvnw spring-boot:run
 ```
 
-Open [http://localhost:8080](http://localhost:8080). Turn on **Practice offline**, queue a payment, and turn it off to see the result. A real disconnect also queues requests after the browser has loaded the guest workspace. The service worker caches the interface while API responses stay outside that cache. The classic dashboard is at `/classic`. Without a frontend build, Spring Boot serves the classic dashboard at the root. Outside public demo mode, the classic dashboard displays local OTP codes without sending email or SMS.
-
-The bridge keeps a bounded receipt history in each public workspace. If the browser loses a settlement response, retrying with the same packet ID can recover that outcome without submitting a new payment. Demo state and receipts expire with the workspace or the server process.
+Open [http://localhost:8080](http://localhost:8080). Local demo OTP codes are displayed by the app; they are **not sent** by email or SMS.
 
 ### Run with Docker Compose
 
@@ -159,16 +152,6 @@ assets/           README product and workflow graphics
 ```
 
 ## Honest demo boundaries
-
-### Reliability verification
-
-The React client assigns a stable request UUID before submission. Within the same temporary workspace, retries recover the original packet; reusing that UUID for different payment details returns a conflict. Receipt recovery also covers repeated bridge submissions. This guarantee ends when the workspace or server is reset; it is not durable distributed exactly-once processing.
-
-The interface includes a request journey and JSON export of recent demo ledger records. Temporary failures use bounded retries and respect rate-limit delays.
-
-Run `./mvnw test` for backend tests, including the database-backed public sandbox suite. After building and starting the application in public mode, run `npm ci --prefix frontend`, `npx --prefix frontend playwright install chromium`, then `npm run test:e2e --prefix frontend`. Browser tests cover offline queueing, offline reload, lost responses and separate visitor sessions. `.github/workflows` contains the automated verification workflow; adding it locally does not mean it has run successfully on GitHub.
-
-Validation snapshot (6 December 2026): React production build and Maven packaging passed. All 15 backend tests passed, including nine real-database integration tests. All four Chromium browser tests passed: practice queue, real offline reload/reconnect, lost-response recovery and visitor isolation. Hosted release verification remains separate.
 
 | Included | Not included |
 | --- | --- |

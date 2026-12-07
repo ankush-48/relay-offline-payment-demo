@@ -7,7 +7,6 @@ import org.springframework.stereotype.Service;
 
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
-import java.math.BigDecimal;
 
 /**
  * Simulates the Bluetooth mesh.
@@ -26,10 +25,6 @@ public class MeshSimulatorService {
     private static final Logger log = LoggerFactory.getLogger(MeshSimulatorService.class);
 
     private final Map<String, VirtualDevice> devices = new ConcurrentHashMap<>();
-    private final Map<String, PacketReceipt> receipts = new LinkedHashMap<>();
-    private final Map<String, CreatedRequest> requests = new HashMap<>();
-    private static final int MAX_RECEIPTS = 500;
-    private static final int MAX_REQUESTS = 500;
 
     public MeshSimulatorService() {
         // Default scenario: 4 offline phones in a basement, 1 phone outside with 4G
@@ -51,33 +46,6 @@ public class MeshSimulatorService {
     public VirtualDevice getDevice(String id) {
         return devices.get(id);
     }
-
-    /**
-     * Reuses a packet when the client lost the creation response. This cache belongs
-     * to one workspace, survives settlement, and intentionally never evicts a key
-     * while the workspace lives: eviction could turn a safe retry into a new debit.
-     * A process restart or explicit local reset still ends this guarantee.
-     */
-    public synchronized CreationResult createRequest(String clientRequestId, String sender, String receiver,
-                                                      BigDecimal amount, int ttl, DemoService demo) throws Exception {
-        RequestDetails details = new RequestDetails(sender, receiver, amount.stripTrailingZeros(), ttl);
-        if (clientRequestId != null) {
-            CreatedRequest previous = requests.get(clientRequestId);
-            if (previous != null) {
-                if (!previous.details().equals(details)) throw new RequestConflictException();
-                return new CreationResult(previous.packet(), true);
-            }
-            if (requests.size() >= MAX_REQUESTS) throw new RequestCapacityException();
-        }
-        MeshPacket packet = demo.createPacket(sender, receiver, amount, "offline-demo", ttl);
-        inject("phone-alice", packet);
-        if (clientRequestId != null) requests.put(clientRequestId, new CreatedRequest(details, packet));
-        return new CreationResult(packet, false);
-    }
-
-    public synchronized int requestCount() { return requests.size(); }
-    public synchronized int receiptCount() { return receipts.size(); }
-    public synchronized boolean hasReceipt(String packetId) { return receipts.containsKey(packetId); }
 
     /**
      * Sender drops a packet into the mesh by handing it to their own device.
@@ -133,8 +101,6 @@ public class MeshSimulatorService {
 
     /** Forward only the packet belonging to one visitor's current demo payment. */
     public synchronized GossipResult gossipPacket(String packetId) {
-        // A client may recover its packet ID after another attempt settled it.
-        if (receipts.containsKey(packetId)) return new GossipResult(0, snapshotMap());
         int transfers = 0;
         List<VirtualDevice> deviceList = new ArrayList<>(devices.values());
         Map<String, MeshPacket> snapshot = new HashMap<>();
@@ -205,42 +171,10 @@ public class MeshSimulatorService {
         devices.values().forEach(device -> device.remove(packetId));
     }
 
-    public synchronized PacketReceipt flushPacket(String packetId, BridgeIngestionService bridge) {
-        PacketReceipt previous = receipts.get(packetId);
-        if (previous != null) return previous;
-        List<BridgeUpload> uploads = collectBridgeUploads(packetId);
-        List<PacketOutcome> outcomes = new ArrayList<>();
-        for (BridgeUpload upload : uploads) {
-            BridgeIngestionService.IngestResult result =
-                    bridge.ingest(upload.packet(), upload.bridgeNodeId(), 5 - upload.packet().getTtl());
-            outcomes.add(new PacketOutcome(
-                    result.outcome(), result.reason() == null ? "" : result.reason(),
-                    result.transactionId() == null ? -1 : result.transactionId(),
-                    upload.bridgeNodeId(), packetId.substring(0, Math.min(8, packetId.length()))));
-        }
-        PacketReceipt receipt = new PacketReceipt(uploads.size(), List.copyOf(outcomes));
-        if (!uploads.isEmpty()) {
-            receipts.put(packetId, receipt);
-            if (receipts.size() > MAX_RECEIPTS) receipts.remove(receipts.keySet().iterator().next());
-            removePacket(packetId);
-        }
-        return receipt;
-    }
-
-    public synchronized void resetMesh() {
+    public void resetMesh() {
         devices.values().forEach(VirtualDevice::clear);
-        receipts.clear();
-        requests.clear();
     }
 
     public record GossipResult(int transfers, Map<String, Integer> deviceCounts) {}
-    private record RequestDetails(String sender, String receiver, BigDecimal amount, int ttl) {}
-    private record CreatedRequest(RequestDetails details, MeshPacket packet) {}
-    public record CreationResult(MeshPacket packet, boolean replayed) {}
-    public static final class RequestConflictException extends RuntimeException {}
-    public static final class RequestCapacityException extends RuntimeException {}
     public record BridgeUpload(String bridgeNodeId, MeshPacket packet) {}
-    public record PacketReceipt(int uploadsAttempted, List<PacketOutcome> results) {}
-    public record PacketOutcome(String outcome, String reason, long transactionId,
-                                String bridgeNode, String packetId) {}
 }

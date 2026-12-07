@@ -9,8 +9,3 @@ target/
 data/
 work/
 .env
-frontend/node_modules/
-frontend/.next/
-frontend/out/
-frontend/playwright-report/
-frontend/test-results/

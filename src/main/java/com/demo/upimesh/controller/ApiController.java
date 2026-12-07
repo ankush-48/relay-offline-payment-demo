@@ -159,21 +159,11 @@ public class ApiController {
         if (req.senderVpa == null || req.receiverVpa == null || req.amount == null) {
             return ResponseEntity.badRequest().body(Map.of("error", "sender, recipient and amount are required"));
         }
-        if (req.clientRequestId != null && !req.clientRequestId.matches(
-                "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")) {
-            return ResponseEntity.badRequest().body(Map.of("error", "clientRequestId must be a UUID"));
-        }
-        MeshSimulatorService requestMesh = mesh;
         if (publicDemo) {
             PublicDemoWorkspaceService.Workspace workspace = workspaces.getOrCreate(session, null);
-            if (req.workspaceId != null && !workspace.getAccountVpa().equals(req.workspaceId)) {
-                return ResponseEntity.status(409).body(Map.of("code", "WORKSPACE_CHANGED",
-                        "error", "The original workspace is unavailable. This request was not submitted."));
-            }
             if (!workspaces.owns(workspace, req.senderVpa) || !workspaces.owns(workspace, req.receiverVpa)) {
                 return ResponseEntity.status(403).body(Map.of("error", "Choose accounts from your private demo workspace."));
             }
-            requestMesh = workspace.getMesh();
         }
         if (req.senderVpa.equals(req.receiverVpa) || req.amount.signum() <= 0
                 || req.amount.scale() > 2 || req.amount.compareTo(new BigDecimal("500.00")) > 0) {
@@ -185,27 +175,22 @@ public class ApiController {
         if (!accountRepo.existsById(req.senderVpa) || !accountRepo.existsById(req.receiverVpa)) {
             return ResponseEntity.badRequest().body(Map.of("error", "unknown demo account"));
         }
-        try {
-            MeshSimulatorService.CreationResult created = requestMesh.createRequest(
-                    req.clientRequestId == null ? null : req.clientRequestId.toLowerCase(Locale.ROOT),
-                    req.senderVpa, req.receiverVpa, req.amount, req.ttl == null ? 5 : req.ttl, demo);
-            MeshPacket packet = created.packet();
-            return ResponseEntity.ok(Map.of(
-                    "packetId", packet.getPacketId(),
-                    "ciphertextPreview", packet.getCiphertext().substring(0, 64) + "...",
-                    "ttl", packet.getTtl(), "injectedAt", "phone-alice", "replayed", created.replayed()));
-        } catch (MeshSimulatorService.RequestConflictException e) {
-            return ResponseEntity.status(409).body(Map.of("code", "IDEMPOTENCY_CONFLICT",
-                    "error", "This request ID was already used with different payment details."));
-        } catch (MeshSimulatorService.RequestCapacityException e) {
-            return ResponseEntity.status(503).body(Map.of("code", "WORKSPACE_CAPACITY",
-                    "error", "This workspace has reached its request limit. Existing requests can still be retried."));
-        }
+        MeshPacket packet = demo.createPacket(
+                req.senderVpa, req.receiverVpa, req.amount, "offline-demo",
+                req.ttl == null ? 5 : req.ttl);
+
+        String startDevice = "phone-alice";
+        activeMesh(session).inject(startDevice, packet);
+
+        return ResponseEntity.ok(Map.of(
+                "packetId", packet.getPacketId(),
+                "ciphertextPreview", packet.getCiphertext().substring(0, 64) + "...",
+                "ttl", packet.getTtl(),
+                "injectedAt", startDevice
+        ));
     }
 
     public static class DemoSendRequest {
-        public String clientRequestId;
-        public String workspaceId;
         public String senderVpa;
         public String receiverVpa;
         public BigDecimal amount;
@@ -230,13 +215,12 @@ public class ApiController {
                             .toList()
             ));
         }
-        Map<String, Object> state = new LinkedHashMap<>();
-        state.put("devices", deviceData);
-        state.put("storedPacketCopies", deviceData.stream().mapToInt(data -> (Integer) data.get("packetCount")).sum());
-        state.put("requestCount", activeMesh.requestCount());
-        state.put("receiptCount", activeMesh.receiptCount());
-        if (!publicDemo) state.put("idempotencyCacheSize", idempotency.size());
-        return state;
+        return Map.of(
+                "devices", deviceData,
+                "idempotencyCacheSize", publicDemo
+                        ? deviceData.stream().mapToInt(data -> (Integer) data.get("packetCount")).sum()
+                        : idempotency.size()
+        );
     }
 
     @PostMapping("/mesh/gossip")
@@ -258,9 +242,7 @@ public class ApiController {
         ResponseEntity<?> limited = rateLimit(session, "mesh-gossip", 12, 180, Duration.ofMinutes(1));
         if (limited != null) return limited;
         MeshSimulatorService activeMesh = activeMesh(session);
-        if (!activeMesh.containsPacket(packetId) && !activeMesh.hasReceipt(packetId)) {
-            return ResponseEntity.badRequest().body(Map.of("error", "packet not found"));
-        }
+        if (!activeMesh.containsPacket(packetId)) return ResponseEntity.badRequest().body(Map.of("error", "packet not found"));
         MeshSimulatorService.GossipResult r = activeMesh.gossipPacket(packetId);
         return ResponseEntity.ok(Map.of("transfers", r.transfers(), "deviceCounts", r.deviceCounts()));
     }
@@ -308,7 +290,24 @@ public class ApiController {
         if (readOnlyPreview) return previewLocked();
         ResponseEntity<?> limited = rateLimit(session, "mesh-flush", 12, 180, Duration.ofMinutes(1));
         if (limited != null) return limited;
-        return ResponseEntity.ok(activeMesh(session).flushPacket(packetId, bridge));
+        MeshSimulatorService activeMesh = activeMesh(session);
+        List<MeshSimulatorService.BridgeUpload> uploads = activeMesh.collectBridgeUploads(packetId);
+        List<Map<String, Object>> results = new ArrayList<>();
+        uploads.parallelStream().forEach(up -> {
+            BridgeIngestionService.IngestResult result =
+                    bridge.ingest(up.packet(), up.bridgeNodeId(), 5 - up.packet().getTtl());
+            synchronized (results) {
+                results.add(Map.of(
+                        "bridgeNode", up.bridgeNodeId(),
+                        "packetId", packetId.substring(0, Math.min(8, packetId.length())),
+                        "outcome", result.outcome(),
+                        "reason", result.reason() == null ? "" : result.reason(),
+                        "transactionId", result.transactionId() == null ? -1 : result.transactionId()
+                ));
+            }
+        });
+        if (!uploads.isEmpty()) activeMesh.removePacket(packetId);
+        return ResponseEntity.ok(Map.of("uploadsAttempted", uploads.size(), "results", results));
     }
 
     @PostMapping("/mesh/reset")
